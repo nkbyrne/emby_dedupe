@@ -45,21 +45,24 @@ SOURCE_HINT_WEIGHTS = {
     "webrip": 75,
     "hdtv": 60,
     "dvdrip": 40,
+    "imax": 20,          # helps fullscreen if height is not reported
+    "open.matte": 30,    # filename hint for taller AR
+    "openmatte": 30,
 }
 AUDIO_HINT_WEIGHTS = {
-    "atmos": 90,
-    "truehd": 80,
-    "dtshd": 70,
+    "atmos": 90,     # still detected as Dolby family, see prefer-dolby logic below
+    "truehd": 80,    # Dolby
+    "dtshd": 70,     # DTS-HD
     "dts.hd": 70,
     "dts": 60,
-    "ddp": 50,
-    "eac3": 50,
+    "ddp": 50,       # Dolby Digital Plus
+    "eac3": 50,      # same as DDP
     "flac": 45,
     "pcm": 45,
     "7.1": 40,
     "5.1": 30,
     "aac": 25,
-    "ac3": 25,
+    "ac3": 25,       # Dolby Digital
     "mp3": 10,
 }
 HDR_HINT_WEIGHTS = {
@@ -77,6 +80,7 @@ FILENAME_NORMALIZERS = [
     (r"\bdts[-_. ]?hd(?:[-_. ]?ma)?\b", "dtshd"),
     (r"\bblu[-_. ]?ray\b", "blu.ray"),
     (r"\bweb[-_. ]?dl\b", "web.dl"),
+    (r"\bopen[-_. ]?matte\b", "open.matte"),
 ]
 
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".mpg", ".mpeg", ".wmv"}
@@ -105,7 +109,7 @@ class VersionCandidate:
         vcodec = self.video_codec or "unknown"
         audio = ",".join(self.audio_codecs) or "-"
         hdr = self.hdr_hint or "-"
-        return f"{size:>9}  {res:>11}  {vcodec:8}  {audio:12}  {hdr:10}  {self.path or '(no path)'}"
+        return f"{size:>9}  {res:>11}  {vcodec:10}  {audio:14}  {hdr:10}  {self.path or '(no path)'}"
 
 
 def normalize_name(s: str) -> str:
@@ -135,8 +139,20 @@ def detect_hints_from_path(path: Optional[str]) -> Tuple[List[str], List[str], O
     return src, aud, hdr
 
 
-def score_candidate(v: VersionCandidate, prefer_4k: bool) -> int:
+def is_dolby_codec(name: str) -> bool:
+    n = name.lower()
+    return any(tag in n for tag in ["ac3", "eac3", "ddp", "dolby", "truehd", "atmos"])
+
+
+def size_points(nbytes: Optional[int]) -> int:
+    if not nbytes:
+        return 0
+    return int((nbytes / (1024 ** 3)) * 5)
+
+
+def score_candidate(v: VersionCandidate, prefer_4k: bool, prefer_dolby_51: bool, prefer_fullscreen: bool) -> int:
     score = 0
+
     # resolution
     if v.height:
         h = v.height
@@ -147,13 +163,16 @@ def score_candidate(v: VersionCandidate, prefer_4k: bool) -> int:
         elif 700 <= h < 1000:
             h = 720
         score += RES_WEIGHTS.get(h, 0)
+
     # codec
     if v.video_codec:
         score += CODEC_WEIGHTS.get(v.video_codec.lower(), 0)
+
     # HDR
     if v.hdr_hint:
         score += HDR_HINT_WEIGHTS.get(v.hdr_hint.lower(), 0)
-    # audio
+
+    # audio generic scoring
     for a in v.audio_codecs:
         score += AUDIO_HINT_WEIGHTS.get(a.lower(), 0)
     if v.audio_layout:
@@ -161,15 +180,52 @@ def score_candidate(v: VersionCandidate, prefer_4k: bool) -> int:
             score += 40
         elif re.search(r"\b5\.1\b", v.audio_layout):
             score += 30
-    # source hints
+
+    # source hints from filename
     for s in v.source_hints:
         score += SOURCE_HINT_WEIGHTS.get(s.lower(), 0)
-    # prefer 4k flag
+
+    # preference: 4k
     if prefer_4k and v.height and v.height >= 2000:
         score += 60
+
+    # preference: Dolby 5.1
+    if prefer_dolby_51:
+        has_51 = bool(v.audio_layout and re.search(r"\b5\.1\b", v.audio_layout))
+        has_dolby = any(is_dolby_codec(a) for a in (v.audio_codecs or []))
+        # strong bonus when both are true
+        if has_51 and has_dolby:
+            score += 120
+        # soft bonus for Dolby with any layout
+        elif has_dolby:
+            score += 60
+        # small bonus for 5.1 even if not Dolby
+        elif has_51:
+            score += 30
+        # soft penalty if clearly DTS but not Dolby
+        if any("dts" in a for a in (v.audio_codecs or [])) and not has_dolby:
+            score -= 30
+
+    # preference: fullscreen on 16:9
+    if prefer_fullscreen:
+        # prefer aspect ratios near 1.78, based on actual stream if possible
+        if v.width and v.height and v.height > 0:
+            ar = float(v.width) / float(v.height)
+            # distance from 1.777..., clamp bonus
+            diff = abs(ar - (16.0 / 9.0))
+            if diff <= 0.02:
+                score += 90        # essentially fills the screen
+            elif diff <= 0.08:
+                score += 50
+            elif diff <= 0.15:
+                score += 20
+            # else no bonus
+        # filename hints if no dimensions
+        if any(h in v.source_hints for h in ["open.matte", "imax"]):
+            score += 25
+
     # size as tiebreaker
-    if v.size_bytes:
-        score += int((v.size_bytes / (1024 ** 3)) * 5)
+    score += size_points(v.size_bytes)
     return score
 
 
@@ -205,8 +261,7 @@ class EmbyClient:
                 "Recursive": "true",
                 "StartIndex": str(start),
                 "Limit": str(page_size),
-                # ask for everything useful, Emby ignores unknown fields
-                "Fields": "Path,MediaSources,MediaStreams,ProductionYear,ProviderIds,SortName,Name",
+                "Fields": "Path,MediaSources,MediaStreams,ProductionYear,ProviderIds,SortName,Name,CommunityRating,CriticRating",
             }
             if library_id:
                 params["ParentId"] = library_id
@@ -223,7 +278,6 @@ class EmbyClient:
 
 
 def provider_group_key(item: Dict) -> Optional[str]:
-    # prefer stable provider IDs for grouping
     pids = item.get("ProviderIds") or {}
     for key in ("Tmdb", "Imdb", "TmdbId", "ImdbId"):
         val = pids.get(key) or item.get(key)
@@ -234,11 +288,9 @@ def provider_group_key(item: Dict) -> Optional[str]:
 
 
 def fallback_title_year_key(item: Dict) -> Optional[str]:
-    # build key from SortName or Name plus ProductionYear
     year = item.get("ProductionYear")
     name = item.get("SortName") or item.get("Name")
     if not name:
-        # try to infer from path directory name like "Title (2017)"
         path = item.get("Path")
         if path:
             m = re.search(r"([^/\\]+)\s*\((19|20)\d{2}\)", Path(path).parent.name)
@@ -247,26 +299,24 @@ def fallback_title_year_key(item: Dict) -> Optional[str]:
                 year = int(m.group(2))
     if not name:
         return None
-    # normalize name
     base = re.sub(r"[^a-z0-9]+", ".", name.lower()).strip(".")
-    if year:
-        return f"title:{base}.{year}"
-    else:
-        return f"title:{base}"
+    return f"title:{base}.{year}" if year else f"title:{base}"
+
+
+def detect_hints_from_path_full(path: Optional[str]) -> Tuple[List[str], List[str], Optional[str]]:
+    # wrapper that also collects source hints like open matte
+    return detect_hints_from_path(path)
 
 
 def extract_candidates_from_item(item: Dict, base_path: Optional[Path], min_bytes: int) -> List[VersionCandidate]:
     gid = provider_group_key(item) or fallback_title_year_key(item)
     if not gid:
         return []
-
     title = item.get("Name") or ""
     year = item.get("ProductionYear")
     base_item_path = item.get("Path")
-
     cands: List[VersionCandidate] = []
 
-    # prefer MediaSources when present
     sources = item.get("MediaSources") or []
     if sources:
         for ms in sources:
@@ -283,7 +333,6 @@ def extract_candidates_from_item(item: Dict, base_path: Optional[Path], min_byte
                 audio_layout=None,
                 audio_codecs=[],
             )
-            # pull streams
             for st in ms.get("MediaStreams") or []:
                 t = st.get("Type")
                 if t == "Video":
@@ -292,7 +341,6 @@ def extract_candidates_from_item(item: Dict, base_path: Optional[Path], min_byte
                     vc = st.get("Codec")
                     if vc:
                         v.video_codec = str(vc).lower()
-                    # detect HDR from various fields
                     for k in ("VideoRange", "VideoRangeType", "VideoDynamicRange", "ColorPrimaries"):
                         val = st.get(k)
                         if val:
@@ -310,15 +358,14 @@ def extract_candidates_from_item(item: Dict, base_path: Optional[Path], min_byte
                     ac = st.get("Codec")
                     if ac:
                         v.audio_codecs.append(str(ac).lower())
-            # add hints from filename
-            src_h, aud_h, hdr_h = detect_hints_from_path(v.path)
+            src_h, aud_h, hdr_h = detect_hints_from_path_full(v.path)
             v.source_hints = src_h
             for a in aud_h:
                 if a not in v.audio_codecs:
                     v.audio_codecs.append(a)
             if not v.hdr_hint and hdr_h:
                 v.hdr_hint = hdr_h
-            # filters
+
             if not v.path:
                 continue
             p = Path(v.path)
@@ -335,12 +382,9 @@ def extract_candidates_from_item(item: Dict, base_path: Optional[Path], min_byte
                 if v.size_bytes < min_bytes:
                     continue
             except Exception:
-                # keep if stat fails, Emby might point to offline storage
                 pass
             cands.append(v)
-
     else:
-        # no MediaSources, fall back to item level path only
         if base_item_path:
             p = Path(base_item_path)
             if base_path:
@@ -349,7 +393,7 @@ def extract_candidates_from_item(item: Dict, base_path: Optional[Path], min_byte
                 except Exception:
                     return []
             if p.suffix.lower() in VIDEO_EXTS:
-                src_h, aud_h, hdr_h = detect_hints_from_path(base_item_path)
+                src_h, aud_h, hdr_h = detect_hints_from_path_full(base_item_path)
                 v = VersionCandidate(
                     group_key=gid,
                     title=title,
@@ -372,7 +416,6 @@ def extract_candidates_from_item(item: Dict, base_path: Optional[Path], min_byte
                         cands.append(v)
                 except Exception:
                     cands.append(v)
-
     return cands
 
 
@@ -396,17 +439,81 @@ def safe_remove(path: Path, trash_dir: Optional[Path], hard_delete: bool) -> Tup
         return False, str(e)
 
 
+# ---------- IMDb rating helpers ----------
+
+def imdb_id_from_item(item: Dict) -> Optional[str]:
+    pids = item.get("ProviderIds") or {}
+    imdb = pids.get("Imdb") or pids.get("ImdbId")
+    if imdb:
+        imdb = str(imdb)
+        if not imdb.startswith("tt"):
+            imdb = f"tt{imdb}"
+        return imdb
+    return None
+
+
+def imdb_rating_via_omdb(imdb_id: str, api_key: str) -> Optional[float]:
+    try:
+        r = requests.get("http://www.omdbapi.com/", params={"i": imdb_id, "apikey": api_key}, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        val = data.get("imdbRating")
+        if val and val != "N/A":
+            return float(val)
+    except Exception:
+        return None
+    return None
+
+
+def get_movie_rating(item: Dict, omdb_api_key: Optional[str]) -> Tuple[Optional[float], str]:
+    """
+    Returns (rating, source), where source is 'imdb', 'community', or 'none'.
+    """
+    if omdb_api_key:
+        imdb_id = imdb_id_from_item(item)
+        if imdb_id:
+            r = imdb_rating_via_omdb(imdb_id, omdb_api_key)
+            if r is not None:
+                return r, "imdb"
+    # fallback to Emby community rating
+    cr = item.get("CommunityRating")
+    if isinstance(cr, (int, float)):
+        try:
+            return float(cr), "community"
+        except Exception:
+            pass
+    return None, "none"
+
+
+def collect_all_paths_for_item(item: Dict, base_path: Optional[Path], min_bytes: int) -> List[Path]:
+    paths = []
+    cands = extract_candidates_from_item(item, base_path=base_path, min_bytes=min_bytes)
+    for v in cands:
+        if v.path:
+            p = Path(v.path)
+            if p.suffix.lower() in VIDEO_EXTS:
+                paths.append(p)
+    return paths
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Delete lower quality duplicate movies using Emby metadata, grouped across items")
+    ap = argparse.ArgumentParser(description="Delete lower quality duplicate movies using Emby metadata, and optionally cull low-rated titles")
     ap.add_argument("--emby-url", required=True, help="Base URL, for example http://pc.lan:8096")
     ap.add_argument("--api-key", required=True, help="Emby API key")
     ap.add_argument("--library-id", help="Optional library ParentId to limit the scan")
     ap.add_argument("--base-path", help="Only act on files under this path, safety net")
     ap.add_argument("--min-size-mb", type=int, default=100, help="Ignore files smaller than this size")
     ap.add_argument("--prefer-4k", action="store_true", help="Prefer 2160p even if smaller")
+    ap.add_argument("--prefer-dolby-51", action="store_true", help="Prefer Dolby codecs and 5.1 layout")
+    ap.add_argument("--prefer-fullscreen", action="store_true", help="Prefer versions close to 16:9 aspect ratio")
     ap.add_argument("--delete", action="store_true", help="Perform deletions or moves, default is dry run")
     ap.add_argument("--trash-dir", help="If set, move losers here instead of unlinking")
     ap.add_argument("--hard-delete", action="store_true", help="Unlink losers instead of moving to trash")
+
+    # New options for IMDb culling
+    ap.add_argument("--min-imdb", type=float, help="Delete any movie with IMDb rating strictly below this value")
+    ap.add_argument("--omdb-api-key", help="OMDb API key, defaults to env OMDB_API_KEY", default=os.environ.get("OMDB_API_KEY"))
+
     ap.add_argument("--debug-groups", action="store_true", help="Print group keys and members that were found")
     args = ap.parse_args()
 
@@ -415,17 +522,53 @@ def main():
     trash_dir = Path(args.trash_dir).resolve() if args.trash_dir else None
     min_bytes = args.min_size_mb * 1024 * 1024
 
-    # gather all candidates, grouped by logical movie key
     groups: Dict[str, List[VersionCandidate]] = {}
     total_items = 0
 
+    # Stats for low rated cull
+    low_rated_movies = 0
+    low_rated_files_removed = 0
+    low_rated_planned: List[str] = []
+
+    # First pass, iterate items and optionally cull low rated titles
     for item in client.iter_movies(library_id=args.library_id):
         total_items += 1
+
+        # Low rated pass
+        if args.min_imdb is not None:
+            rating, rsrc = get_movie_rating(item, args.omdb_api_key)
+            title = item.get("Name") or "Unknown"
+            year = item.get("ProductionYear") or "year?"
+            if rating is not None and rating < args.min_imdb:
+                low_rated_movies += 1
+                paths = collect_all_paths_for_item(item, base_path=base_path, min_bytes=min_bytes)
+                print(f"\nLow rating, removing: {title} ({year})  rating={rating:.1f} source={rsrc}")
+                for p in paths:
+                    if not args.delete:
+                        print(f"Would delete (low rating): {p}")
+                        low_rated_planned.append(str(p))
+                    else:
+                        ok, what = safe_remove(p, trash_dir=trash_dir, hard_delete=args.hard_delete)
+                        if ok:
+                            print(f"Deleting (low rating): {p}  [{what}]")
+                            low_rated_files_removed += 1
+                            try:
+                                parent = p.parent
+                                if parent.exists() and parent.is_dir() and not any(parent.iterdir()):
+                                    parent.rmdir()
+                                    print(f"Cleaned empty folder: {parent}")
+                            except Exception:
+                                pass
+                        else:
+                            print(f"Error deleting {p}: {what}")
+                # do not include this item in duplicate grouping
+                continue
+
+        # If not culled, proceed to build duplicate groups
         cands = extract_candidates_from_item(item, base_path=base_path, min_bytes=min_bytes)
         for v in cands:
             groups.setdefault(v.group_key, []).append(v)
 
-    # filter to groups with multiple versions
     multi = {k: vs for k, vs in groups.items() if len(vs) >= 2}
 
     if args.debug_groups:
@@ -439,10 +582,15 @@ def main():
     total_removed = 0
     planned: List[str] = []
 
+    # Second pass, existing duplicate pruning
     for k, versions in multi.items():
-        # score all
         for v in versions:
-            v.score = score_candidate(v, prefer_4k=args.prefer_4k)
+            v.score = score_candidate(
+                v,
+                prefer_4k=args.prefer_4k,
+                prefer_dolby_51=args.prefer_dolby_51,
+                prefer_fullscreen=args.prefer_fullscreen,
+            )
         ordered = sorted(versions, key=lambda x: (x.score, x.size_bytes or 0), reverse=True)
         best = ordered[0]
         losers = ordered[1:]
@@ -465,7 +613,6 @@ def main():
                 if ok:
                     print(f"Deleting: {p}  [{what}]")
                     total_removed += 1
-                    # clean empty parent dir
                     try:
                         parent = p.parent
                         if parent.exists() and parent.is_dir() and not any(parent.iterdir()):
@@ -476,17 +623,31 @@ def main():
                 else:
                     print(f"Error deleting {p}: {what}")
 
+    # Summary
     print("\nSummary")
     print(f"  Movies scanned: {total_items}")
+    if args.min_imdb is not None:
+        print(f"  Movies below IMDb threshold: {low_rated_movies}  (threshold={args.min_imdb})")
+        if args.delete:
+            print(f"  Files removed for low rated: {low_rated_files_removed}")
+            if trash_dir and not args.hard_delete:
+                print(f"  Low rated moved to: {trash_dir}")
+        else:
+            if low_rated_planned:
+                print("  These low rated files would be deleted:")
+                for p in low_rated_planned:
+                    print(f"    - {p}")
+            else:
+                print("  No low rated files matched")
     print(f"  Movies with multiple versions: {total_multiversion}")
     if args.delete:
-        print(f"  Files removed: {total_removed}")
+        print(f"  Files removed as duplicates: {total_removed}")
         if trash_dir and not args.hard_delete:
             print(f"  Losers moved to: {trash_dir}")
     else:
-        print("  DRY RUN MODE: no files were deleted")
+        print("  DRY RUN MODE, no files were deleted")
         if planned:
-            print("  These files would be deleted:")
+            print("  These duplicate files would be deleted:")
             for p in planned:
                 print(f"    - {p}")
         else:
@@ -502,4 +663,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("Interrupted", file=sys.stderr)
         sys.exit(130)
-
